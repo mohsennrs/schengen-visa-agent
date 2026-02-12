@@ -1,19 +1,24 @@
-from fastapi import FastAPI, HTTPException, BackgroundTasks
-from pydantic import BaseModel
-from typing import Optional
 import asyncio
 import os
+import uuid
+from pathlib import Path
 
 from browser_use import Agent, Browser, ChatBrowserUse
 from dotenv import load_dotenv
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+from typing import Optional
+
 try:
     from request import VisaApplicationData
 except ImportError:
     from api.request import VisaApplicationData
 
+from prompts import generate_visa_task
+
 load_dotenv()
 
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = Path(__file__).resolve().parent.parent
 
 app = FastAPI(
     title="Browser Use API",
@@ -22,15 +27,13 @@ app = FastAPI(
 )
 
 # Store task status
-task_status = {}
+task_status: dict[str, dict] = {}
 
 
 class TaskRequest(BaseModel):
     task: str
     headless: bool = True
     max_steps: int = 100
-
-
 
 
 class TaskResponse(BaseModel):
@@ -43,6 +46,19 @@ class AsyncTaskResponse(BaseModel):
     task_id: str
     status: str
     message: str
+
+
+def on_step(browser_state, agent_output, step_num):
+    print(f"[Step {step_num}] {agent_output.current_state.next_goal}")
+
+
+def _build_sensitive_data() -> dict:
+    return {
+        "applyvisa.um.dk": {
+            "username": os.getenv("VISA_USERNAME"),
+            "password": os.getenv("VISA_PASSWORD"),
+        }
+    }
 
 
 @app.get("/")
@@ -78,104 +94,31 @@ async def run_task(request: TaskRequest):
         raise HTTPException(status_code=500, detail=str(e))
 
 
-def generate_visa_task(data: VisaApplicationData) -> str:
-    """Generate the visa application task prompt from request data"""
-    return f"""
-## Task: Denmark Visa Application - Complete Form Fill
-
-### Step 1: Login
-1. Navigate to https://applyvisa.um.dk/NVP.App/login
-2. Click on Login button
-3. Enter credentials:
-   - Username: mohsen.nurisa@gmail.com
-   - Password: Mohsen@1371
-4. If CAPTCHA or 2FA appears, pause and ask user to complete it
-
-### Step 2: Start Application
-1. Select application city: Dublin
-2. Proceed to Personal Information page
-
-### Step 3: Fill Personal Information Form
-Use the following passport details:
-
-**Document Type:** {data.passportType}
-**Country of Issue:** {data.passportNationality}
-
-**Personal Details:**
-- Surname: {data.passportSurname}
-- Given Name: {data.passportFirstName}
-- Date of Birth: {data.passportDateOfBirth}
-- Sex: {data.passportSex}
-- Nationality: {data.passportNationality}
-- Place of Birth: {data.passportPlaceOfBirth}, {data.passportCountryOfBirth}
-
-**Passport Details:**
-- Passport Number: {data.passportNumber}
-- Date of Issue: {data.passportDateOfIssue}
-- Date of Expiry: {data.passportDateOfExpiry}
-- Issuing Authority: {data.passportIssuingAuthority}
-
-**IRP Card Details:**
-- IRP Card Number: {data.irpCardNumber}
-- Registration Number: {data.irpRegistrationNumber}
-- Stamp Type: {data.irpStampType}
-- Card Expiry: {data.irpCardExpiry}
-- Date of Issue: {data.irpDateOfIssue}
-- Place of Issue: {data.irpPlaceOfIssue}
-
-### Step 4: Fill Travel Details (if applicable)
-**Flight Information:**
-- Booking Reference: {data.flightBookingReference or 'N/A'}
-- Passenger Name: {data.flightPassengerName or 'N/A'}
-- Departure Date: {data.flightDepartureDate or 'N/A'}
-- Departure Airport: {data.flightDepartureAirport or 'N/A'} ({data.flightDepartureCity or 'N/A'})
-- Destination Airport: {data.flightDestinationAirport or 'N/A'} ({data.flightDestinationCity or 'N/A'}, {data.flightDestinationCountry or 'N/A'})
-- Return Date: {data.flightReturnDate or 'N/A'}
-- Airline: {data.flightAirline or 'N/A'}
-- Duration of Stay: {data.durationOfStay or 'N/A'}
-
-### Step 5: Fill Financial Details (if applicable)
-**Bank Statement:**
-- Account Holder: {data.bankAccountHolder or 'N/A'}
-- Bank Name: {data.bankName or 'N/A'}
-- Bank Address: {data.bankAddress or 'N/A'}
-- IBAN: {data.bankIBAN or 'N/A'}
-- Statement Period: {data.bankStatementPeriod or 'N/A'}
-- Opening Balance: {data.bankOpeningBalance or 'N/A'}
-- Closing Balance: {data.bankClosingBalance or 'N/A'}
-
-### Step 6: Tick Required Checkbox
-Find and tick any declaration/confirmation checkbox on the page
-
-### Step 7: Proceed and Report
-After completing the form sections, STOP and tell me:
-- What page you are now on
-- What information is being requested next
-- Summary of all fields filled so far
-- Any fields that could not be filled or had issues
-
-### Rules:
-- If any field is unclear or has unexpected options, pause and ask me
-- If date format is different, convert accordingly (DD/MM/YYYY or select from dropdowns)
-- If a dropdown doesn't have an exact match, select the closest option and note it
-"""
-
-
 async def run_visa_agent_task(task_id: str, headless: bool, max_steps: int, data: VisaApplicationData):
     """Background task to run the visa agent"""
     try:
         task_status[task_id] = {"status": "running", "result": None, "error": None}
 
         llm = ChatBrowserUse()
-        browser = Browser(headless=headless)
+        fallback_llm = ChatBrowserUse()
 
-        task_prompt = generate_visa_task(data)
+        browser = Browser(
+            headless=headless,
+            allowed_domains=["applyvisa.um.dk"],
+        )
 
         agent = Agent(
-            task=task_prompt,
+            task=generate_visa_task(data),
             llm=llm,
+            fallback_llm=fallback_llm,
             browser=browser,
+            sensitive_data=_build_sensitive_data(),
             use_thinking=True,
+            use_judge=True,
+            max_failures=5,
+            generate_gif=True,
+            save_conversation_path=str(BASE_DIR / "conversation.json"),
+            register_new_step_callback=on_step,
         )
 
         result = await agent.run(max_steps=max_steps)
@@ -202,10 +145,8 @@ async def run_visa_agent(
     max_steps: int = 150,
 ):
     """Start the Denmark Visa Application agent (non-blocking)"""
-    import uuid
     task_id = str(uuid.uuid4())
 
-    # Start the agent in the background
     asyncio.create_task(run_visa_agent_task(task_id, headless, max_steps, data))
 
     return AsyncTaskResponse(
