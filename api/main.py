@@ -87,8 +87,8 @@ def generate_visa_task(data: VisaApplicationData) -> str:
 1. Navigate to https://applyvisa.um.dk/NVP.App/login
 2. Click on Login button
 3. Enter credentials:
-   - Username: chandanaramesh.6683@gmail.com
-   - Password: RameshKCC@6683
+   - Username: mohsen.nurisa@gmail.com
+   - Password: Mohsen@1371
 4. If CAPTCHA or 2FA appears, pause and ask user to complete it
 
 ### Step 2: Start Application
